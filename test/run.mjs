@@ -7,7 +7,18 @@
 import { spawn } from "node:child_process";
 import { join } from "node:path";
 
-const OFFLINE = ["catalogue.mjs", "quota.mjs", "plugin.mjs", "log.mjs", "stream.mjs"];
+const OFFLINE = [
+  "catalogue.mjs",
+  "quota.mjs",
+  "plugin.mjs",
+  "log.mjs",
+  "stream.mjs",
+  "device-token.mjs",
+  "errors.mjs",
+  "dsml.mjs",
+  "sanitize.mjs",
+  "growth.mjs",
+];
 
 function run(file) {
   return new Promise((resolve) => {

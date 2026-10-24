@@ -13,7 +13,7 @@
 - **纯 OpenAI 兼容 SSE** — 直连 `https://www.workbuddy.{ai|cn}/v2/chat/completions`，`reasoning_content` 以原生思考流呈现。
 - **完整 agentic 工具调用** — 并行 tool call、工具参数增量流、`tool` 角色结果回传，均已对真实网关验证。
 - **凭据自动发现链** — 插件 options → 环境变量 → 自身存储 → 桌面端 auth 文件。与已登录的 WorkBuddy 桌面端共存时开箱即用。
-- **账号工具** — 按发放记录读取剩余积分（`_quota`）、领取每日签到（`_checkin`）、查看当前生效的凭据（`_account`）。完全不在请求路径上：所有失败都以消息返回而不是抛出，且两个 billing 工具都能用环境变量关掉，无需更新插件。
+- **账号工具** — 按发放记录读取剩余积分（`_quota`）、领取每日签到或国际版活动奖励（`_checkin`）、查看当前生效的凭据（`_account`）。完全不在请求路径上：所有失败都以消息返回而不是抛出，且两个 billing 工具都能用环境变量关掉，无需更新插件。
 - **认证自愈** — 401/403 会触发一次 token 刷新（走桌面端刷新接口）并自动重放请求一次。
 - **`opencode auth login` 浏览器登录** — OAuth 式登录 + 轮询取回凭据，落盘到 `~/.config/opencode/workbuddy-auth.json`。
 - **思考强度变体**（`low` / `medium` / `high` / `xhigh` / `max`），以 opencode model variant 暴露。
@@ -197,6 +197,27 @@ Intl:  GET {baseUrl}/v3/config                             （回退 /v2，再�
 
 想知道某区域最终用了哪个来源，去 opencode 日志里 grep `catalogue[<区域>]: N models …`——它会写明来源（`live`、`cache`、`fixture` 或 `static`）。
 
+## 聊天渠道校验（device token）
+
+`/v2/chat/completions` 被腾讯 **T-Sec 天御 TuringShield** 的渠道校验拦截。请求若不带有效的 `X-Device-Token`，会被业务码 `11128`（`request illegal`，*"这次调用没通过渠道校验……请用官方版本重新发送"*）拒绝。计费与模型发现**不**受此限制——只有聊天接口被拦。
+
+该 token 由 WorkBuddy 桌面客户端内置的原生插件生成（`resources/app.asar.unpacked/native/turing-sdk`：`turing_sdk.node` + `TuringShieldSDK.dll`）。它把硬件设备指纹与一次 T-Sec 往返结合，且刻意做得短命（官方客户端每 5 分钟刷新一次），**只存在于 Windows 与 macOS**——没有 Linux 或纯 JS 的等价实现。
+
+插件会自动处理：
+
+1. **手动 token** — `deviceToken` provider 选项，或 `WORKBUDDY_DEVICE_TOKEN`（国际）/ `WORKBUDDY_CN_DEVICE_TOKEN`（国内）。优先级最高。
+2. **已安装的桌面端** — 在 Windows/macOS 上，插件会定位该应用，加载它自带的 N-API 插件（ABI 稳定，opencode 的 Node 可直接加载），用应用 `product.json` 里的 T-Sec channel id 完成配置，并生成/缓存 token（5 分钟刷新，进行中的请求会去重）。
+
+两者都不可用时，聊天请求仍会发出，`11128` 会带上下面的提示一起抛出；插件其它部分不受影响。
+
+| 变量 | 作用 |
+|---|---|
+| `WORKBUDDY_DEVICE_TOKEN=<token>` | 手动指定国际版 device token（跳过自动发现）。 |
+| `WORKBUDDY_CN_DEVICE_TOKEN=<token>` | 手动指定国内版 device token。 |
+| `WORKBUDDY_TURING_SDK_DIR=<dir>` | 桌面端装在非常规位置时，显式指定 `.../native/turing-sdk` 目录。 |
+| `WORKBUDDY_TURING_CHANNEL_ID=<n>` | 覆盖 T-Sec channel id（默认取应用 `product.json`，否则海外为 `400111`）。 |
+| `WORKBUDDY_TURING_ENABLED=0` | 完全关闭原生 device token 路径。 |
+
 ## 用法
 
 选择模型（比如 1M 档）：
@@ -240,11 +261,16 @@ opencode run -m workbuddy/deepseek-v4.1-flash "hello"
 |---|---|
 | `_account` | 当前 provider、解析出的 uid、过期时间、基址与凭据来源——绝不输出 token 本身。*"现在用的是哪个 WorkBuddy 账号？"* |
 | `_quota` | 所有生效发放的剩余积分：每个包的剩余/总量、到期时间，以及最快到期的那笔。*"我还有多少额度？"* |
-| `_checkin` | 领取每日签到积分。幂等：同一天第二次调用返回 `already`。 |
+| `_checkin` | 国内版：领取每日签到积分（幂等，同一天第二次返回 `already`）。国际版：领取待领取的 **Growth Buddy** 活动奖励；没有待领取项时返回 `none` 且不发起领取请求。 |
 
 余额接口比 chat 多包一层（`data.Response.Data.Accounts`），且每一行是一个**发放实例**而不是一个包：重复充值与每日签到都会各自生成一行、各自带到期时间——这也是为什么"快要到期的那笔"值得和总额分开显示。
 
 直接问 agent：*"查一下 WorkBuddy 余额"*、*"签到"*——它会按你所处接入点选用对应工具。
+
+两个地区发放积分的方式不同，`_checkin` 分别适配：
+
+- **国内版**有真正的每日签到接口（`POST /v2/billing/meter/daily-checkin`），幂等，同一天第二次调用返回 `already`。
+- **国际版**关闭了签到（`productFeatures.DisableCheckin`），积分以 *Growth Buddy* 活动奖励的形式发放。`_checkin` 先轮询只读的 `GET /v2/activity/growth/buddy/info`；只有网关报告存在待领取的 buddy 时，才 `POST /v2/activity/growth/buddy/travel/claim`。没有待领取项时返回 `none`，**不产生任何写入**。两次调用都会带上活动接口要求的桌面端身份请求头（`User-Agent: WorkBuddy/<版本>`、`X-IDE-Type`/`X-IDE-Name`/`X-IDE-Version`、`X-Product: WorkBuddy`、`X-Product-Code: workbuddy`）；可用 `WORKBUDDY_APP_VERSION` 覆盖所声明的版本号。
 
 **`_checkin` 会写你的账号。** 它只会因为一次显式的工具调用而触发——绝不在启动时、绝不在请求路径上，也从不重试。活动结束、接口改形、接口消失，都不会弄坏任何东西：每种失败都作为一条 agent 可读的消息返回，凭据分毫不动。两个开关无需更新插件即可关闭它：
 
@@ -269,6 +295,7 @@ opencode run -m workbuddy/deepseek-v4.1-flash "hello"
 
 - **你以为会在的模型不见了** — 模型 id 以实时目录为准，所以接口没给某个账号列出的模型，插件就不再提供。查日志里的 `catalogue[<区域>]: N models <来源>`：来源是 `live|cache` 就是网关在决定；设 `WORKBUDDY_DISABLE_MODEL_DISCOVERY=1` 回到内置表，确认该模型是否重新出现。
 
+- **`400 request illegal`（业务码 `11128`）** — 聊天渠道校验失败：缺 `X-Device-Token`。在本机安装并登录 WorkBuddy **桌面端**（Windows/macOS），插件会自动加载其原生插件；或把从官方客户端抓到的 token 设到 `WORKBUDDY_DEVICE_TOKEN`。计费（`_quota`/`_checkin`）不受影响。
 - **刷新之后仍然 `401`/`403`** — 桌面端会话过期：重新登录 WorkBuddy 桌面端，或用 `opencode auth login`。
 - **Browser Login 一直等不到结果** — 账号属于另一个站点。改选匹配的接入点（`WorkBuddy AI` 或 `WorkBuddy AI (CN)`）即可；每个接入点打开的是自己的登录页，不再需要折腾 `WORKBUDDY_BASE_URL`。
 - **`WorkBuddy credentials not found. Run /connect workbuddy-cn`** — 该接入点还没登录过。它与 `workbuddy` 的存储本就是分开的，两个站点各登录一次。
@@ -292,6 +319,7 @@ npm run test:live # 需要已登录凭据
 | `test/quota.mjs` | billing 隔离性：传输失败、HTTP 500、以 `200` 返回的 HTML 登录页、被清空的响应体、活动下线、无凭据、两个开关、到期时间解析——以及这些情况都不能抛异常、不能改动凭据、不能弄丢已注册的工具 |
 | `test/stream.mjs` | SSE 分块（一段连续回答必须只有一对 `text-start`/`text-end`） |
 | `test/log.mjs` | 日志策略：终端干净、完整追踪进日志文件 |
+| `test/device-token.mjs` | 聊天渠道校验头：env/选项优先级、区域隔离、可用时附带 `X-Device-Token`、不可用时干净省略 |
 
 `test/live.mjs [model] [intl|cn]` 与 `test/tools.mjs [model] [intl|cn]` 打真实网关，需要目标接入点已登录（`hy3` 在两个站点都免费，是最省额度的默认选择）。两者也都读 `$WORKBUDDY_REGION`。
 

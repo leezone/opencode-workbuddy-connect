@@ -6,6 +6,14 @@ export const WORKBUDDY_INTL_BASE = "https://www.workbuddy.ai";
 export const WORKBUDDY_CN_BASE = "https://www.workbuddy.cn";
 export const USER_AGENT = "CLI/2.63.2 CodeBuddy/2.63.2";
 
+/**
+ * Client version the activity endpoints are gated on. The reference client
+ * reads `process.env.WORKBUDDY_APP_VERSION` and announces it in both
+ * `User-Agent: WorkBuddy/<version>` and `X-IDE-Version`; a missing or malformed
+ * value makes those endpoints reject the request outright.
+ */
+export const WORKBUDDY_CLIENT_VERSION = process.env.WORKBUDDY_APP_VERSION || "2.63.2";
+
 // Own-credential-store file names (under $XDG_CONFIG_HOME/opencode). One per
 // integration point so a CN login never clobbers an international login.
 export const INTL_STORE_NAME = "workbuddy-auth.json";
@@ -91,6 +99,57 @@ export const BILLING_RESOURCE_PATH = "/v2/billing/meter/get-user-resource";
 export const BILLING_CHECKIN_PATH = "/v2/billing/meter/daily-checkin";
 
 /**
+ * International auto-credit ("Growth Buddy"). The CN daily check-in does not
+ * exist there -- `productFeatures.DisableCheckin` is true -- so credits arrive
+ * as an activity reward the client polls for and then claims. Both endpoints
+ * are client-gated: they also need the desktop headers
+ * (`User-Agent: WorkBuddy/<ver>`, `X-IDE-Type`/`X-IDE-Name`/`X-IDE-Version`,
+ * `X-Product: WorkBuddy`) plus `X-Product-Code: workbuddy`.
+ *
+ * GET is read-only (safe to poll); the claim is a MUTATION and only runs from
+ * an explicit tool call.
+ */
+export const GROWTH_BUDDY_INFO_PATH = "/v2/activity/growth/buddy/info";
+export const GROWTH_BUDDY_CLAIM_PATH = "/v2/activity/growth/buddy/travel/claim";
+/** Product scope header the growth endpoints are routed by. */
+export const GROWTH_BUDDY_PRODUCT_CODE = "workbuddy";
+
+/**
+ * Remaining growth-domain endpoints (same origin with the credential). The
+ * workbuddy web domains serve BOTH routing generations side by side -- the
+ * verified live pair above carries the `/v2` prefix, while the web growth
+ * center's task-claim path is verified WITHOUT it (`/activity/growth/...`,
+ * x-client-platform: web). Every caller probes its primary shape and falls
+ * back once on 404; see growth.ts growthCall().
+ */
+export const BUDDY_TRAVEL_STATUS_PATH = "/activity/growth/buddy/travel/status";
+export const BUDDY_TRAVEL_DEPART_PATH = "/activity/growth/buddy/travel/depart";
+export const BUDDY_FIRST_PATH = "/activity/growth/buddy/first";
+export const BUDDY_AGREEMENT_PATH = "/activity/growth/buddy/agreement";
+export const STREAK_PATH = "/activity/growth/streak";
+export const STREAK_REDEEM_PATH = "/activity/growth/redeem";
+export const LOTTERY_SUMMARY_PATH = "/activity/growth/lottery/summary";
+export const LOTTERY_DRAW_PATH = "/activity/growth/lottery/draw";
+export const TASKS_LIST_PATH = "/activity/growth/tasks";
+/** Claim rides the task code in the PATH, no body (web growth-center shape). */
+export const TASK_CLAIM_BASE_PATH = "/activity/growth/tasks";
+/** Behavior-event reporting: lights the streak and unlocks `first_buddy`. */
+export const REPORT_PATH = "/v2/report";
+/** Meter-family compensation endpoints (same family as daily-checkin). */
+export const COMPENSATION_STATUS_PATH = "/billing/meter/compensation-status";
+export const COMPENSATION_CLAIM_PATH = "/billing/meter/claim-compensation";
+/**
+ * Enterprise allocation query. Personal `/billing/meter/get-user-resource*`
+ * answers an EMPTY Accounts list for enterprise credentials (code 0, null) --
+ * the quota is real, it just lives behind this endpoint instead. `credit` is
+ * USAGE THIS CYCLE (opposite polarity of the personal "remain" semantics);
+ * `limitNum` is the allocation, so remain = limitNum - credit. limitNum < 0
+ * means unlimited. Members cannot see the enterprise POOL total (403) -- only
+ * their own slice.
+ */
+export const ENTERPRISE_USAGE_PATH = "/v2/billing/meter/get-enterprise-user-usage";
+
+/**
  * Campaign kill-switch. The daily check-in is a MUTATION against an endpoint
  * that may disappear (campaign ends), change shape, or start rate-limiting.
  * When set, the check-in tool short-circuits BEFORE resolving credentials
@@ -104,6 +163,19 @@ export const BILLING_DISABLE_ENV = "WORKBUDDY_DISABLE_BILLING";
 
 /** Business code meaning "already checked in today" -- success-shaped, not a fault. */
 export const CHECKIN_ALREADY_CODE = 10001;
+/** Second observed already-checked-in code (reference: 10001/14001). */
+export const CHECKIN_ALREADY_ALT_CODE = 14001;
+
+/**
+ * Outbound fingerprint sanitization (opt-in). The upstream content filter
+ * matches a handful of CLI template sentences byte-for-byte and kills the
+ * whole request; rewriting one word defuses it without changing meaning.
+ * Off by default: unlike the neutral-prompt fallback it REWRITES user-visible
+ * conversation bytes, so it stays behind an explicit switch.
+ */
+export const WORKBUDDY_SANITIZE_ENV = "WORKBUDDY_SANITIZE";
+/** Kill switch for the content-block -> neutral system prompt fallback. */
+export const WORKBUDDY_DISABLE_PROMPT_FALLBACK_ENV = "WORKBUDDY_DISABLE_PROMPT_FALLBACK";
 /** Mirror of the reference client's hour-long catalogue TTL. */
 export const MODEL_CATALOGUE_TTL_MS = 60 * 60 * 1000;
 /** Failures retry sooner -- a transient 500 must not cost an hour. */

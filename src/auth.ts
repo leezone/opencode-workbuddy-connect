@@ -46,6 +46,12 @@ export interface WorkBuddyProviderOptions {
   /** opencode provider id of the integration point in effect (`workbuddy` /
    * `workbuddy-cn`); used for messages that tell the user what to re-run. */
   providerID?: string;
+  /** A pre-minted `X-Device-Token` for the chat channel check. Normally the
+   * plugin mints one from the installed desktop app's Turing SDK
+   * (see device-token.ts); this is the manual escape hatch. */
+  deviceToken?: string;
+  /** Explicit .../native/turing-sdk directory for the desktop Turing SDK. */
+  turingSdkDir?: string;
 }
 
 function optionalString(value: unknown): string | undefined {

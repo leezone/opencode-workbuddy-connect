@@ -23,6 +23,15 @@ import {
   ZERO_COST,
 } from "./constants.js";
 import { readEnvSafe } from "./env-helpers.js";
+import {
+  claimCompensation,
+  claimTaskReward,
+  compensationStatus,
+  type GrowthClosureReport,
+  growthClosure,
+  listGrowthTasks,
+  type TasksReport,
+} from "./growth.js";
 import { createWorkBuddy, WorkBuddyLanguageModel } from "./language-model.js";
 import {
   errorMessage,
@@ -38,7 +47,48 @@ import {
   OFFLINE_MODEL,
   type WorkBuddyModelDefinition,
 } from "./models.js";
-import { dailyCheckin, fetchQuota, formatQuota } from "./quota.js";
+import { fetchQuota, formatQuota } from "./quota.js";
+
+/** Human lines for a growth closure report: one glyph + action + detail. */
+function formatClosureReport(report: GrowthClosureReport): string {
+  if (report.disabled) return `growth[${report.region}]: disabled — ${report.error ?? ""}`;
+  if (report.unsupported)
+    return `growth[${report.region}]: enterprise account — no personal growth system`;
+  const glyph = { ok: "✔", skipped: "→", failed: "✘" } as const;
+  const lines = report.steps.map(
+    (step) => `  ${glyph[step.status]} ${step.action}: ${step.detail}`,
+  );
+  const head = `growth[${report.region}]: ${report.ok ? "ok" : "completed with failures"}`;
+  const rewards = report.rewards.length > 0 ? `\n  rewards: ${report.rewards.join(", ")}` : "";
+  return [head, ...lines].join("\n") + rewards;
+}
+
+/** Human table for the task scan. */
+function formatTasksReport(report: TasksReport): string {
+  if (report.unsupported)
+    return `tasks[${report.region}]: enterprise account — no personal growth system`;
+  if (!report.ok)
+    return `tasks[${report.region}]: unavailable — ${report.error ?? "unknown error"}`;
+  if (report.tasks.length === 0) return `tasks[${report.region}]: no tasks listed`;
+  const lines = report.tasks.map((task) => {
+    const state = task.claimed
+      ? "claimed"
+      : task.claimable
+        ? "CLAIMABLE"
+        : task.locked
+          ? "locked"
+          : `${task.current}/${task.target}`;
+    const reward = [
+      task.credit > 0 ? `+${task.credit}c` : "",
+      task.energy > 0 ? `+${task.energy}e` : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+    return `  ${task.claimable ? "★" : " "} ${task.code} — ${task.title || "(untitled)"} ${reward} [${state}]`;
+  });
+  const head = `tasks[${report.region}]: ${report.tasks.length} listed, ${report.claimableCount} claimable`;
+  return [head, ...lines].join("\n");
+}
 
 export { createWorkBuddy, WorkBuddyLanguageModel };
 
@@ -53,6 +103,10 @@ type WorkBuddyPluginOptions = PluginOptions & {
   apiKey?: string;
   userID?: string;
   baseUrl?: string;
+  /** Manual chat device token (see device-token.ts). */
+  deviceToken?: string;
+  /** Explicit .../native/turing-sdk directory for the desktop Turing SDK. */
+  turingSdkDir?: string;
 };
 
 // ---------------------------------------------------------------------------
@@ -242,6 +296,12 @@ async function applyLegacyConfig(cfg: LegacyConfig, options?: PluginOptions): Pr
   if (userID && current.options.userID === undefined) current.options.userID = userID;
   const baseUrl = optionString(options, "baseUrl");
   if (baseUrl && current.options.baseUrl === undefined) current.options.baseUrl = baseUrl;
+  const deviceToken = optionString(options, "deviceToken");
+  if (deviceToken && current.options.deviceToken === undefined)
+    current.options.deviceToken = deviceToken;
+  const turingSdkDir = optionString(options, "turingSdkDir");
+  if (turingSdkDir && current.options.turingSdkDir === undefined)
+    current.options.turingSdkDir = turingSdkDir;
   current.options.baseURL ??= loginBase(options);
   current.models ??= {};
 
@@ -432,6 +492,8 @@ async function setupV2(ctx: PluginContext, opts: WorkBuddyPluginOptions): Promis
           apiKey: stored.apiKey || optionString(opts, "apiKey") || event.options.apiKey,
           baseUrl: stored.baseUrl || optionString(opts, "baseUrl"),
           storeName: stored.storeName || optionString(opts, "storeName"),
+          deviceToken: optionString(opts, "deviceToken"),
+          turingSdkDir: optionString(opts, "turingSdkDir"),
           providerID: id,
         });
         logPlugin(`setup[v2]: language handler hit model=${event.model.id}`);
@@ -454,6 +516,8 @@ function legacyHooks(options?: WorkBuddyPluginOptions): Hooks {
   const accountTool = `${id.replace(/-/g, "_")}_account`;
   const quotaTool = `${id.replace(/-/g, "_")}_quota`;
   const checkinTool = `${id.replace(/-/g, "_")}_checkin`;
+  const tasksTool = `${id.replace(/-/g, "_")}_tasks`;
+  const compensationTool = `${id.replace(/-/g, "_")}_compensation`;
   const region = regionOf(options);
   const billingOpts = (): WorkBuddyProviderOptions => ({
     apiKey: optionString(options, "apiKey"),
@@ -613,18 +677,23 @@ function legacyHooks(options?: WorkBuddyPluginOptions): Hooks {
       }),
       [checkinTool]: tool({
         description:
-          `Claim today's daily check-in credits on the ${name} account. This is ` +
-          "a MUTATION (minted as a fresh 100-credit instance per gateway " +
-          "policy) but is idempotent: a second call today reports status " +
-          "`already` with no side effect. Use only when the user explicitly " +
-          "asks to check in / 签到 / 领积分.",
+          region === "intl"
+            ? `Run the full "${name}" growth closure: report chat activity (lights the streak), ` +
+              "then walk the Growth Buddy travel state machine (adopt -> depart -> claim) for the " +
+              "pending rewards. It is a MUTATION batch, so use it only when the user explicitly asks " +
+              "to claim credits / 领积分 / 签到. Idempotent per day: already-collected steps report " +
+              "`skipped` and send nothing."
+            : `Run the full ${name} growth closure: daily check-in, chat-activity report, streak tier ` +
+              "redeem (7/14/28d) and every available lottery draw. This is a MUTATION batch but is " +
+              "idempotent per day: already-collected steps report `skipped` with no side effect. Use " +
+              "only when the user explicitly asks to check in / 签到 / 领积分.",
         args: {},
         execute: async () => {
           try {
-            const result = await dailyCheckin(region, billingOpts());
-            const lines = [`checkin[${region}]: ${result.status} -- ${result.message}`];
+            const report = await growthClosure(region, billingOpts());
+            const lines = [formatClosureReport(report)];
             let balance: number | undefined;
-            if (result.status === "claimed") {
+            if (report.ok && !report.disabled && !report.unsupported && report.rewards.length > 0) {
               // Only worth a second request if this call actually minted credits.
               const follow = await fetchQuota(region, billingOpts());
               balance = follow.totalRemain;
@@ -636,15 +705,105 @@ function legacyHooks(options?: WorkBuddyPluginOptions): Hooks {
             }
             return {
               output: lines.join("\n"),
-              data: { status: result.status, region, message: result.message, balance },
+              data: {
+                ok: report.ok,
+                region,
+                disabled: report.disabled ?? false,
+                unsupported: report.unsupported ?? false,
+                steps: report.steps,
+                rewards: report.rewards,
+                balance,
+                ...(report.error ? { error: report.error } : {}),
+              },
             };
           } catch (error) {
-            // Same contract as the balance tool: a check-in that cannot run is
+            // Same contract as the balance tool: a closure that cannot run is
             // reported, never thrown. The campaign may vanish entirely and the
             // plugin must keep working.
             return {
               output: `checkin[${region}]: failed (${error instanceof Error ? error.message : String(error)})`,
               data: { status: "failed", region },
+            };
+          }
+        },
+      }),
+      [tasksTool]: tool({
+        description:
+          `List the ${name} growth tasks (read-only): each task's progress toward its target, ` +
+          "reward, and whether its reward is claimable right now. Pass a task `code` to claim " +
+          "that completed task's reward (MUTATION). Use when the user asks about tasks, 任务, " +
+          "progress rewards, or what can still be collected.",
+        args: {
+          claim: tool.schema
+            .string()
+            .describe("Task code to claim (from a previous scan). Omit for a read-only scan."),
+        },
+        execute: async (args: { claim?: string }) => {
+          try {
+            const claimCode = typeof args.claim === "string" ? args.claim.trim() : "";
+            if (claimCode !== "") {
+              const result = await claimTaskReward(region, claimCode, billingOpts());
+              const output = result.ok
+                ? `task[${region}]: ${claimCode} -- ${result.already ? "already claimed (no-op)" : `claimed ${[result.credit > 0 ? `+${result.credit}c` : "", result.energy > 0 ? `+${result.energy}e` : ""].filter(Boolean).join(" ") || "reward"}`}`
+                : `task[${region}]: ${claimCode} -- refused (${result.error ?? "unknown error"})`;
+              return { output, data: { ...result, region } };
+            }
+            const report = await listGrowthTasks(region, billingOpts());
+            return { output: formatTasksReport(report), data: { ...report } };
+          } catch (error) {
+            return {
+              output: `tasks[${region}]: failed (${error instanceof Error ? error.message : String(error)})`,
+              data: { ok: false, region, tasks: [] },
+            };
+          }
+        },
+      }),
+      [compensationTool]: tool({
+        description:
+          `Check the ${name} service-compensation campaign (query only): whether one is active, ` +
+          "its credit amount and deadline, and whether it was already claimed. Pass `claim: true` " +
+          "to first re-check and then claim the pending credit (MUTATION — the claim is gated on a " +
+          "fresh status query). Use when the user asks about compensation / 补偿 / service credits.",
+        args: {
+          claim: tool.schema
+            .boolean()
+            .describe("Set true to also claim the pending compensation credit."),
+        },
+        execute: async (args: { claim?: boolean }) => {
+          try {
+            if (args.claim === true) {
+              const result = await claimCompensation(region, billingOpts());
+              return {
+                output: `compensation[${region}]: ${result.status} -- ${result.message}`,
+                data: { ...result },
+              };
+            }
+            const status = await compensationStatus(region, billingOpts());
+            if (status.unsupported) {
+              return {
+                output: `compensation[${region}]: enterprise account — no compensation system`,
+                data: { ...status },
+              };
+            }
+            if (!status.ok) {
+              return {
+                output: `compensation[${region}]: query failed — ${status.error ?? "unknown error"}`,
+                data: { ...status },
+              };
+            }
+            const state = status.pending
+              ? `PENDING ${status.creditNum}c (deadline ${status.endTime || "unknown"})`
+              : status.claimed
+                ? "already claimed"
+                : "no campaign active";
+            return {
+              output: `compensation[${region}]: ${state}`,
+              data: { ...status },
+            };
+          } catch (error) {
+            return {
+              output: `compensation[${region}]: failed (${error instanceof Error ? error.message : String(error)})`,
+              data: { ok: false, region },
             };
           }
         },

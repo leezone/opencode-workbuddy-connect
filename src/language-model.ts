@@ -23,9 +23,21 @@ import {
   type WorkBuddyProviderOptions,
 } from "./auth.js";
 import { flashMaxTokensCap, PROVIDER_ID, type WBRegion } from "./constants.js";
+import { resolveDeviceToken } from "./device-token.js";
+import { collectToolNames, MarkupRepair } from "./dsml.js";
 import { readEnvSafe } from "./env-helpers.js";
+import { classifyUpstreamError, extractUpstreamId } from "./errors.js";
 import { errorMessage, logPlugin, logWarn } from "./log.js";
 import { getModelDefinition, OFFLINE_MODEL_ID, type WorkBuddyModelDefinition } from "./models.js";
+import {
+  applyNeutralSystem,
+  promptDegradeActive,
+  promptFallbackDisabled,
+  type SanitizableMessage,
+  sanitizeEnabled,
+  sanitizeMessages,
+  triggerPromptDegrade,
+} from "./sanitize.js";
 import { transformPrompt, transformTools } from "./transform.js";
 
 // ---------------------------------------------------------------------------
@@ -217,15 +229,29 @@ function buildRequestBody(
   const effort = resolveReasoningEffort(options, model);
   if (effort) body.reasoning_effort = effort;
 
+  // Opt-in fingerprint scrub (WORKBUDDY_SANITIZE=1): the upstream content
+  // filter byte-matches a handful of CLI template sentences and kills the
+  // whole request; one rewritten word defuses it. Runs before the degrade
+  // gate so a degrade-period request does not re-strip different bytes.
+  if (sanitizeEnabled()) {
+    sanitizeMessages(body.messages as unknown as SanitizableMessage[]);
+  }
+
   return { body, warnings };
 }
 
+/**
+ * Builds the error for a failed chat response, enriched by the upstream
+ * classification: kind-specific guidance, the upstream-stated reset wall-clock
+ * for model-level throttles, and a correlation id for support requests.
+ */
 function throwWorkBuddyApiError(
   status: number,
   url: string,
   body: string,
   providerOptions: WorkBuddyProviderOptions = {},
 ): never {
+  const cls = classifyUpstreamError(status, body);
   let message = `WorkBuddy API error ${status}`;
   try {
     const parsed = JSON.parse(body) as {
@@ -238,6 +264,12 @@ function throwWorkBuddyApiError(
   } catch {
     /* non-JSON error body */
   }
+  const upstreamId = extractUpstreamId(body);
+  if (upstreamId) message += ` (upstream id ${upstreamId})`;
+  if (cls.resetAtMs !== undefined) {
+    message += ` — upstream resets the limit at ${new Date(cls.resetAtMs).toISOString()} (their wording is UTC+8)`;
+  }
+  if (cls.hint) message += ` — ${cls.hint}`;
   if (status === 401 || status === 403) {
     message += ` — the credential was rejected. Re-run /connect ${connectName(providerOptions)} or refresh the desktop login.`;
   }
@@ -247,7 +279,7 @@ function throwWorkBuddyApiError(
     requestBodyValues: undefined,
     statusCode: status,
     responseBody: body,
-    isRetryable: status === 429 || status >= 500,
+    isRetryable: cls.retryable,
   });
 }
 
@@ -344,6 +376,15 @@ export class WorkBuddyLanguageModel implements LanguageModelV3 {
       options,
       regionOfOptions(this.providerOptions),
     );
+    // Degrade gate (reference parity): once a fingerprint false positive has
+    // been seen, requests go straight to the neutral system prompt until the
+    // next CST midnight instead of bouncing off the filter every time.
+    let degraded = false;
+    if (promptDegradeActive() && !promptFallbackDisabled()) {
+      applyNeutralSystem(body as { messages: SanitizableMessage[] });
+      degraded = true;
+      logPlugin("chat: degrade period active -- neutral system prompt applied");
+    }
     let opened: { response: Response; url: string };
     try {
       opened = await this.openRequest(credentials, body, abortController);
@@ -379,6 +420,34 @@ export class WorkBuddyLanguageModel implements LanguageModelV3 {
           }
         }
       }
+      // Content-policy interception is a system-prompt fingerprint false
+      // positive most of the time: same request, neutral system prompt, one
+      // retry. A second block means the user content itself tripped review --
+      // surfaced verbatim, never retried again.
+      const kind = classifyUpstreamError(status, text).kind;
+      if (kind === "content_blocked" && !degraded && !promptFallbackDisabled()) {
+        triggerPromptDegrade();
+        applyNeutralSystem(body as { messages: SanitizableMessage[] });
+        logPlugin(
+          "chat: content-blocked (likely fingerprint false positive) -- neutral prompt retry",
+        );
+        try {
+          const retry = await this.openRequest(credentials, body, abortController);
+          if (retry.response.ok) {
+            return this.streamOf(retry.response, body, warnings, detachAbort);
+          }
+          detachAbort();
+          throwWorkBuddyApiError(
+            retry.response.status,
+            retry.url,
+            await retry.response.text().catch(() => ""),
+            this.providerOptions,
+          );
+        } catch (retryError) {
+          detachAbort();
+          throw retryError;
+        }
+      }
       throwWorkBuddyApiError(status, opened.url, text, this.providerOptions);
     }
     return this.streamOf(opened.response, body, warnings, detachAbort);
@@ -403,10 +472,18 @@ export class WorkBuddyLanguageModel implements LanguageModelV3 {
   ): Promise<{ response: Response; url: string }> {
     const base = baseUrlFor(credentials, this.providerOptions);
     const url = `${base}/v2/chat/completions`;
+    // The gateway rejects /v2/chat/completions (code 11128) unless the request
+    // carries the Turing device token. Minting is best-effort and cached; when
+    // it is unavailable the request still goes out and the 11128 is surfaced.
+    const deviceToken = await resolveDeviceToken(regionOfOptions(this.providerOptions), {
+      deviceToken: this.providerOptions.deviceToken,
+      turingSdkDir: this.providerOptions.turingSdkDir,
+    });
     const response = await fetch(url, {
       method: "POST",
       headers: {
         ...chatHeaders(credentials, this.providerOptions),
+        ...(deviceToken ? { "X-Device-Token": deviceToken } : {}),
         "Content-Type": "application/json",
         Accept: "text/event-stream",
         "Cache-Control": "no-cache",
@@ -425,7 +502,7 @@ export class WorkBuddyLanguageModel implements LanguageModelV3 {
     detachAbort: () => void,
   ): LanguageModelV3StreamResult {
     return {
-      stream: this.responseToStream(response, warnings, detachAbort),
+      stream: this.responseToStream(response, body, warnings, detachAbort),
       request: { body },
       response: { headers: Object.fromEntries(response.headers.entries()) },
     };
@@ -433,6 +510,7 @@ export class WorkBuddyLanguageModel implements LanguageModelV3 {
 
   private responseToStream(
     response: Response,
+    body: Record<string, unknown>,
     warnings: SharedV3Warning[],
     detachAbort: () => void,
   ): ReadableStream<LanguageModelV3StreamPart> {
@@ -445,12 +523,22 @@ export class WorkBuddyLanguageModel implements LanguageModelV3 {
 
         const decoder = new TextDecoder();
         const emitter = new StreamEmitter(controller);
+        // Native tool-call markup repair (see dsml.ts): active for every turn,
+        // permanently retired the moment the upstream produces a real
+        // structured tool_call (the repair must never override one).
+        const repair = new MarkupRepair(collectToolNames(body), true);
+        let repairActive = repair.enabled;
         const toolCalls: ToolCallState[] = [];
         let buffer = "";
         let rawFinishReason: string | undefined;
         let rawUsage: WorkBuddyChunk["usage"];
         let sawToolCall = false;
         let done = false;
+        // Per-request observability: first-byte latency and streaming token
+        // rate land in the plugin log (debug level) -- the same lines the
+        // reference gateway prints per request.
+        const startedAt = Date.now();
+        let firstChunkAt = 0;
 
         const startToolCall = (state: ToolCallState): string => {
           if (!state.id) state.id = crypto.randomUUID();
@@ -479,7 +567,41 @@ export class WorkBuddyLanguageModel implements LanguageModelV3 {
           sawToolCall = true;
         };
 
+        /** Emits a markup-restored call: complete args in one shot. */
+        const emitRepairedCall = (call: { name: string; arguments: string }) => {
+          emitter.endReasoning();
+          emitter.endText();
+          const id = crypto.randomUUID();
+          controller.enqueue({ type: "tool-input-start", id, toolName: call.name });
+          controller.enqueue({ type: "tool-input-end", id });
+          controller.enqueue({
+            type: "tool-call",
+            toolCallId: id,
+            toolName: call.name,
+            input: call.arguments,
+          });
+          sawToolCall = true;
+        };
+
+        /** Content text goes through the repair state machine. */
+        const emitContent = (delta: string) => {
+          if (!delta) return;
+          if (!repairActive) {
+            emitter.text(delta);
+            return;
+          }
+          const fed = repair.feed(delta);
+          if (fed.text) emitter.text(fed.text);
+          for (const call of fed.calls) emitRepairedCall(call);
+          if (repair.converted > 0 || repair.rejected > 0) {
+            logPlugin(
+              `dsml: seen=${repair.seen} converted=${repair.converted} rejected=${repair.rejected}`,
+            );
+          }
+        };
+
         const handleChunk = (chunk: WorkBuddyChunk) => {
+          if (!firstChunkAt) firstChunkAt = Date.now();
           if (chunk.id || chunk.model || chunk.created) {
             controller.enqueue({
               type: "response-metadata",
@@ -498,7 +620,7 @@ export class WorkBuddyLanguageModel implements LanguageModelV3 {
           const delta = choice.delta;
           if (!delta) return;
           if (delta.reasoning_content) emitter.reasoning(delta.reasoning_content);
-          if (delta.content) emitter.text(delta.content);
+          if (delta.content) emitContent(delta.content);
           // The gateway stamps EVERY delta with an empty `tool_calls: []`, and
           // `[]` is truthy -- testing the array alone closed the open text /
           // reasoning block on every token, so opencode rendered one token per
@@ -509,6 +631,15 @@ export class WorkBuddyLanguageModel implements LanguageModelV3 {
           if (tcDeltas?.length) {
             emitter.endReasoning();
             emitter.endText();
+            // Real structured calls arrived: the repair layer must stop
+            // interpreting text (never override a genuine call). Bytes it is
+            // still holding come back verbatim.
+            if (repairActive) {
+              const tail = repair.retire();
+              repairActive = false;
+              if (tail) emitter.text(tail);
+              logPlugin("dsml: structured tool_calls seen -- markup repair retired");
+            }
             for (const tc of tcDeltas) {
               const index = tc.index ?? 0;
               let state = toolCalls[index];
@@ -575,6 +706,11 @@ export class WorkBuddyLanguageModel implements LanguageModelV3 {
             if (done) break;
           }
 
+          // Whatever the repair held back belongs to the text stream again.
+          if (repairActive) {
+            const tail = repair.flush();
+            if (tail) emitter.text(tail);
+          }
           emitter.closeOpenBlocks();
           for (const state of toolCalls) finishToolCall(state);
           controller.enqueue({
@@ -584,6 +720,7 @@ export class WorkBuddyLanguageModel implements LanguageModelV3 {
             providerMetadata: { workbuddy: {} },
           });
           controller.close();
+          logStreamStats(startedAt, firstChunkAt, rawUsage, modelID, repair);
         } catch (error) {
           controller.enqueue({
             type: "error",
@@ -603,6 +740,29 @@ export class WorkBuddyLanguageModel implements LanguageModelV3 {
       },
     });
   }
+}
+
+/** One line per stream: TTFB, duration, token rate. Debug-level (log file). */
+function logStreamStats(
+  startedAt: number,
+  firstChunkAt: number,
+  usage: WorkBuddyChunk["usage"],
+  modelID: string,
+  repair: MarkupRepair,
+): void {
+  const now = Date.now();
+  const ttfb = firstChunkAt ? `${firstChunkAt - startedAt}ms` : "no-data";
+  const totalMs = now - startedAt;
+  const completion = usage?.completion_tokens;
+  const rate =
+    completion && totalMs > 0 ? ` ${((completion / totalMs) * 1000).toFixed(1)} tok/s` : "";
+  const repaired =
+    repair.seen > 0
+      ? ` dsml(seen=${repair.seen} converted=${repair.converted} rejected=${repair.rejected})`
+      : "";
+  logPlugin(
+    `stream ${modelID}: ttfb ${ttfb}, total ${totalMs}ms,${rate} out=${completion ?? "?"} tokens${repaired}`,
+  );
 }
 
 /**

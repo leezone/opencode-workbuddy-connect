@@ -22,7 +22,9 @@ delete process.env.WORKBUDDY_DISABLE_BILLING;
 delete process.env.WORKBUDDY_DISABLE_CHECKIN;
 
 const { fetchQuota, dailyCheckin, formatQuota, parseExpiryMs } = await import("../dist/quota.js");
-const { PROVIDER_ID_CN, CN_STORE_NAME } = await import("../dist/constants.js");
+const { PROVIDER_ID, PROVIDER_ID_CN, CN_STORE_NAME, INTL_STORE_NAME } = await import(
+  "../dist/constants.js"
+);
 
 let failures = 0;
 const check = (ok, what) => {
@@ -36,6 +38,7 @@ const check = (ok, what) => {
 
 // A fresh, self-consistent credential so resolution needs no network + no
 // refresh side effects. Domain is set so postBilling reaches fetch at all.
+// PERSONAL account: the enterprise branch has its own dedicated sections below.
 const STORE_DIR = join(process.env.XDG_CONFIG_HOME, "opencode");
 const STORE_FILE = join(STORE_DIR, CN_STORE_NAME);
 mkdirSync(STORE_DIR, { recursive: true });
@@ -48,7 +51,7 @@ const cred = {
     uid: "100001",
     nickname: "sandbox",
     domain: "www.workbuddy.cn",
-    enterpriseId: "ent-1",
+    enterpriseId: "",
   },
 };
 writeFileSync(STORE_FILE, `${JSON.stringify(cred, null, 2)}\n`, { mode: 0o600 });
@@ -295,10 +298,14 @@ check(parseExpiryMs({}) === 0, "object -> 0");
   const hooks = await mod.definePlugin("cn").server({ client: undefined }, {});
   const toolNames = Object.keys(hooks.tool ?? {});
   check(
-    ["workbuddy_cn_account", "workbuddy_cn_quota", "workbuddy_cn_checkin"].every((t) =>
-      toolNames.includes(t),
-    ),
-    `all 3 tools still registered during outage (${toolNames.join(",")})`,
+    [
+      "workbuddy_cn_account",
+      "workbuddy_cn_quota",
+      "workbuddy_cn_checkin",
+      "workbuddy_cn_tasks",
+      "workbuddy_cn_compensation",
+    ].every((t) => toolNames.includes(t)),
+    `all 5 tools still registered during outage (${toolNames.join(",")})`,
   );
 
   const acct = await hooks.tool.workbuddy_cn_account.execute({}, {});
@@ -320,13 +327,209 @@ check(parseExpiryMs({}) === 0, "object -> 0");
   threw = false;
   try {
     const c = await hooks.tool.workbuddy_cn_checkin.execute({}, {});
-    check(c.data?.status === "failed", "checkin tool reports failed during outage");
+    check(
+      c.data?.ok === false && typeof c.data?.error === "string",
+      "checkin tool reports a failed closure during outage",
+    );
+    check(!/✘/.test(c.output) || /failed/.test(c.output), "checkin output carries the failure");
   } catch {
     threw = true;
   }
   check(!threw, "checkin tool never throws into the dispatcher");
 
   restore();
+}
+
+// --- 12. international "check-in" is the Growth Buddy activity reward ------
+// The intl build has no daily check-in (productFeatures.DisableCheckin). It
+// polls a read-only info endpoint and only claims when a buddy is present, so
+// an empty activity must NOT fire the claim mutation.
+{
+  const intlFile = join(STORE_DIR, INTL_STORE_NAME);
+  const intlCred = {
+    version: 1,
+    credential: {
+      accessToken: "fake-intl-token-do-not-send-anywhere",
+      refreshToken: "",
+      expiresAtMs: Date.now() + 3_600_000,
+      uid: "200002",
+      nickname: "sandbox-intl",
+      domain: "www.workbuddy.ai",
+      enterpriseId: "",
+    },
+  };
+  writeFileSync(intlFile, `${JSON.stringify(intlCred, null, 2)}\n`, { mode: 0o600 });
+  const intlOptions = { providerID: PROVIDER_ID, storeName: INTL_STORE_NAME };
+
+  // 12a. no buddy pending -> status none, exactly one GET, no claim call.
+  {
+    mockFetch(() => jsonResponse(200, { code: 0, msg: "", data: { buddy: null } }));
+    const c = await dailyCheckin("intl", intlOptions);
+    const [only] = calls;
+    restore();
+    check(c.status === "none", "intl no buddy -> status none");
+    check(calls.length === 1, "intl no buddy -> exactly one request (no claim)");
+    check(only.url.endsWith("/v2/activity/growth/buddy/info"), "intl polls the info endpoint");
+    check(only.init.method === "GET", "intl info poll is a GET (read-only)");
+    check(only.init.headers["X-Product-Code"] === "workbuddy", "intl sends X-Product-Code");
+    check(only.init.headers["X-Product"] === "WorkBuddy", "intl overrides X-Product to WorkBuddy");
+    check(/^WorkBuddy\//.test(only.init.headers["User-Agent"]), "intl announces the desktop UA");
+    check(
+      only.init.headers["X-IDE-Type"] === "WorkBuddy" &&
+        only.init.headers["X-IDE-Name"] === "WorkBuddy" &&
+        typeof only.init.headers["X-IDE-Version"] === "string",
+      "intl sends the desktop IDE identity headers",
+    );
+  }
+
+  // 12b. buddy present -> claim, reported as claimed.
+  {
+    mockFetch((url) =>
+      String(url).includes("/info")
+        ? jsonResponse(200, { code: 0, msg: "", data: { buddy: { id: "travel-1" } } })
+        : jsonResponse(200, { code: 0, msg: "领取成功", data: {} }),
+    );
+    const c = await dailyCheckin("intl", intlOptions);
+    const claim = calls.find((call) => call.url.endsWith("/travel/claim"));
+    restore();
+    check(c.status === "claimed", "intl buddy present -> claimed");
+    check(c.message.includes("领取成功"), "intl claim message preserved");
+    check(calls.length === 2, "intl claim -> info then claim");
+    check(claim?.init.method === "POST", "intl claim is a POST mutation");
+    check(claim?.init.headers["X-Product-Code"] === "workbuddy", "claim carries X-Product-Code");
+    check(claim?.init.body === "{}", "claim posts an empty JSON object");
+    check(
+      !calls.some((call) => call.url.includes("daily-checkin")),
+      "intl never calls the CN daily-checkin endpoint",
+    );
+  }
+
+  // 12c. info refusal -> failed, and no claim is attempted.
+  {
+    mockFetch(() => jsonResponse(200, { code: 10001, msg: "activity offline", data: {} }));
+    const c = await dailyCheckin("intl", intlOptions);
+    restore();
+    check(c.status === "failed" && /10001/.test(c.message), "intl info code -> failed");
+    check(calls.length === 1, "intl info refusal -> no claim attempted");
+  }
+
+  // 12d. claim refusal -> failed with the gateway code.
+  {
+    mockFetch((url) =>
+      String(url).includes("/info")
+        ? jsonResponse(200, { code: 0, data: { buddy: { id: "travel-1" } } })
+        : jsonResponse(200, { code: 14018, msg: "credit exhausted", data: {} }),
+    );
+    const c = await dailyCheckin("intl", intlOptions);
+    restore();
+    check(c.status === "failed" && /14018/.test(c.message), "intl claim refusal -> failed");
+  }
+
+  // 12e. full outage is still returned, never thrown.
+  {
+    globalThis.fetch = async () => {
+      throw new TypeError("simulated intl outage");
+    };
+    const c = await dailyCheckin("intl", intlOptions);
+    restore();
+    check(c.status === "failed", "intl outage -> failed result, no throw");
+  }
+
+  rmSync(intlFile);
+}
+
+// --- 13. enterprise credentials: different endpoint, opposite polarity ------
+// Enterprise creds get an EMPTY personal Accounts list from the generic branch
+// (verified by the reference gateway) -- reporting 0 forever would be a lie.
+// fetchQuota must switch to get-enterprise-user-usage, where `credit` is USAGE
+// THIS CYCLE (the opposite of the personal "remain"), and the check-in /
+// growth endpoints answer with the enterprise refusal, so they short-circuit.
+{
+  writeFileSync(STORE_FILE, credBytesBefore, { mode: 0o600 });
+  const enterpriseCred = {
+    version: 1,
+    credential: {
+      accessToken: "fake-ent-token-do-not-send-anywhere",
+      refreshToken: "",
+      expiresAtMs: Date.now() + 3_600_000,
+      uid: "600006",
+      nickname: "sandbox-ent",
+      domain: "www.workbuddy.cn",
+      enterpriseId: "ent-77",
+    },
+  };
+  writeFileSync(STORE_FILE, `${JSON.stringify(enterpriseCred, null, 2)}\n`, { mode: 0o600 });
+
+  // 13a. finite allocation: remain = limit - used (polarity flip), tenant id rides.
+  mockFetch(() =>
+    jsonResponse(200, {
+      code: 0,
+      data: { limitNum: 1000, credit: 812.45, cycleEndTime: 1790565194000 },
+    }),
+  );
+  const q = await fetchQuota("cn", options);
+  restore();
+  check(q.ok === true && q.unlimited === false, "enterprise finite allocation parses");
+  check(
+    q.totalRemain === 188 && q.totalCapacity === 1000,
+    "remain = limit - round(usage): 1000 - 812 = 188 (round half-up)",
+  );
+  check(
+    q.packages[0]?.name === "Enterprise allocation",
+    "package honestly labelled as the member slice",
+  );
+  check(q.soonestExpiryMs === 1790565194000, "cycle expiry surfaces as the soonest expiry");
+  const usageCall = calls[0];
+  check(
+    usageCall.init.headers["X-Tenant-Id"] === "ent-77",
+    "X-Tenant-Id rides the enterprise header",
+  );
+  check(
+    usageCall.url.includes("get-enterprise-user-usage"),
+    "enterprise branch hits get-enterprise-user-usage",
+  );
+  check(
+    formatQuota(q).includes("unlimited") === false,
+    "finite enterprise rendering avoids the unlimited label",
+  );
+
+  // 13b. limitNum < 0 means unlimited.
+  mockFetch(() => jsonResponse(200, { code: 0, data: { limitNum: -1, credit: 42 } }));
+  const unlimited = await fetchQuota("cn", options);
+  restore();
+  check(unlimited.unlimited === true && unlimited.ok === true, "negative limit -> unlimited");
+  check(
+    unlimited.totalRemain === 0 && unlimited.totalCapacity === 0,
+    "unlimited carries no finite totals",
+  );
+  check(formatQuota(unlimited).includes("unlimited"), "unlimited rendering says so");
+  check(
+    /42 used/.test(formatQuota(unlimited)),
+    "usage-this-cycle still shown for an unlimited slice",
+  );
+
+  // 13c. check-in refuses: enterprise accounts have no personal growth system,
+  // and the refusal must short-circuit BEFORE any network call. (No byte-check
+  // here: the store legitimately holds the enterprise credential in this
+  // section and is restored at the end.)
+  mockFetch(() => jsonResponse(200, { code: 10001, msg: "enterprise accounts not supported" }));
+  const c = await dailyCheckin("cn", options);
+  restore();
+  check(c.status === "unsupported", "enterprise check-in -> unsupported (not failed)");
+  check(calls.length === 0, "enterprise check-in makes zero network calls");
+
+  // 13d. enterprise outage degrades exactly like the personal path.
+  mockFetch(() => {
+    throw new TypeError("enterprise outage");
+  });
+  const outage = await fetchQuota("cn", options);
+  restore();
+  check(
+    outage.ok === false && /enterprise outage/.test(outage.error ?? ""),
+    "enterprise outage -> graceful report",
+  );
+
+  writeFileSync(STORE_FILE, credBytesBefore, { mode: 0o600 });
 }
 
 console.log(failures === 0 ? "\nPASS" : `\nFAIL (${failures})`);

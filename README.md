@@ -13,7 +13,7 @@ Zero-credential setup if you use the WorkBuddy / CodeBuddy desktop app: the plug
 - **Pure OpenAI-compatible SSE** against `https://www.workbuddy.{ai|cn}/v2/chat/completions`, with `reasoning_content` streamed as native thinking.
 - **Full agentic tool use** — parallel tool calls, streaming tool-argument deltas, and `tool`-role result replay verified against the live gateway.
 - **Credential discovery chain** — plugin options → environment → own store → desktop app auth file. Works out of the box next to a logged-in WorkBuddy desktop.
-- **Account tools** — read your remaining credits per grant (`_quota`), claim the daily check-in (`_checkin`) and inspect which credential is live (`_account`). Strictly off the request path: every failure is returned as a message rather than thrown, and both billing tools can be switched off by environment variable without a plugin update.
+- **Account tools** — read your remaining credits per grant (`_quota`), claim the daily check-in or international activity reward (`_checkin`) and inspect which credential is live (`_account`). Strictly off the request path: every failure is returned as a message rather than thrown, and both billing tools can be switched off by environment variable without a plugin update.
 - **Self-healing auth** — a 401/403 triggers one token refresh (via the desktop refresh endpoint) and one automatic replay of the request.
 - **Browser login in `opencode auth login`** — OAuth-style login with polling, stored to `~/.config/opencode/workbuddy-auth.json`.
 - **Reasoning-effort variants** (`low` / `medium` / `high` / `xhigh` / `max`) exposed as opencode model variants.
@@ -211,6 +211,27 @@ Nothing about discovery can break auth. A 500, a timeout, an empty response, or 
 
 To see what a region resolved to, check opencode's log for `catalogue[<region>]: N models …` — it names the source (`live`, `cache`, `fixture` or `static`).
 
+## Chat channel check (device token)
+
+`/v2/chat/completions` is gated by Tencent's **T-Sec TuringShield** channel check. A request without a valid `X-Device-Token` is refused with business code `11128` (`request illegal`, *"this call failed channel verification… please resend from the official client"*). Billing and model discovery are **not** gated — only chat is.
+
+The token is minted by a native addon that ships inside the WorkBuddy desktop app (`resources/app.asar.unpacked/native/turing-sdk`: `turing_sdk.node` + `TuringShieldSDK.dll`). It fuses a hardware device fingerprint with a T-Sec round trip, is deliberately short-lived (the official client refreshes it every 5 minutes), and exists **only on Windows and macOS** — there is no Linux or pure-JS equivalent.
+
+The plugin handles this automatically:
+
+1. **Manual token** — `deviceToken` provider option or `WORKBUDDY_DEVICE_TOKEN` (international) / `WORKBUDDY_CN_DEVICE_TOKEN` (CN). Wins over everything.
+2. **Installed desktop app** — on Windows/macOS the plugin locates the app, loads its own N-API addon (ABI-stable, so opencode's Node can load it), configures it with the T-Sec channel id baked into the app's `product.json`, and mints/caches the token (5-minute refresh, in-flight deduped).
+
+If neither is available the chat request still goes out and the `11128` is surfaced with the hint below; nothing else about the plugin is affected.
+
+| Variable | Effect |
+|---|---|
+| `WORKBUDDY_DEVICE_TOKEN=<token>` | Manual international device token (bypasses discovery). |
+| `WORKBUDDY_CN_DEVICE_TOKEN=<token>` | Manual CN device token. |
+| `WORKBUDDY_TURING_SDK_DIR=<dir>` | Explicit `.../native/turing-sdk` directory if the app is installed somewhere unusual. |
+| `WORKBUDDY_TURING_CHANNEL_ID=<n>` | Override the T-Sec channel id (defaults to the app's `product.json`, else `400111` overseas). |
+| `WORKBUDDY_TURING_ENABLED=0` | Disable the native device-token path entirely. |
+
 ## Usage
 
 Pick a model (e.g. the 1M one):
@@ -254,11 +275,16 @@ Each integration point ships three agent-visible tools, named after the provider
 |---|---|
 | `_account` | Resolved provider, uid, expiry, base URL and credential source — never the token value. *"which WorkBuddy account is active?"* |
 | `_quota` | Remaining credits across every active grant: per-package remain/total, expiry, and which one expires first. *"how much quota do I have left?"* |
-| `_checkin` | Claims the daily check-in grant. Idempotent: a second call the same day reports `already`. |
+| `_checkin` | CN: claims the daily check-in grant (idempotent — a second call reports `already`). International: claims the pending **Growth Buddy** activity reward; reports `none` and sends no claim when nothing is pending. |
 
 The balance endpoint wraps one level deeper than chat (`data.Response.Data.Accounts`) and each row is a **grant instance**, not a package — repeated top-ups and daily check-ins each mint their own row with its own expiry, which is why an expiring-soon row is worth showing separately from your total.
 
 Ask the agent: *"check my WorkBuddy balance"*, *"签到"* — it picks the tool for the integration point you're on.
+
+The two regions grant credits differently, and `_checkin` follows each one:
+
+- **CN** has a real daily check-in endpoint (`POST /v2/billing/meter/daily-checkin`). It is idempotent, so a second call the same day answers `already`.
+- **International** disables the check-in (`productFeatures.DisableCheckin`) and delivers credits as a *Growth Buddy* activity reward. `_checkin` first polls the read-only `GET /v2/activity/growth/buddy/info`; only when the gateway reports a pending buddy does it `POST /v2/activity/growth/buddy/travel/claim`. With nothing pending it reports `none` and performs **no** mutation. Both calls carry the desktop-client identity headers the activity endpoints require (`User-Agent: WorkBuddy/<version>`, `X-IDE-Type`/`X-IDE-Name`/`X-IDE-Version`, `X-Product: WorkBuddy`, `X-Product-Code: workbuddy`); set `WORKBUDDY_APP_VERSION` to override the announced version.
 
 **`_checkin` writes to your account.** It is only ever fired from an explicit tool call — never on startup, never on a request path, and it is never retried. If the campaign ends, changes shape, or the endpoint goes away, nothing breaks: every failure is returned as a message the agent can read, and the credential is untouched. Two switches turn it off without a plugin update:
 
@@ -294,6 +320,7 @@ counts) or `setup[v2]`.
 
 - **A model you expected is missing** — the live catalogue is authoritative for ids, so if the endpoint doesn't list a model for your account, the plugin won't offer it. Check the log line `catalogue[<region>]: N models <source>`: with `source=live|cache` the gateway is deciding; set `WORKBUDDY_DISABLE_MODEL_DISCOVERY=1` to go back to the bundled table and confirm the model reappears.
 
+- **`400 request illegal` (code `11128`)** — the chat channel check failed: no `X-Device-Token`. Install and sign in to the WorkBuddy **desktop app** on this machine (Windows/macOS) and the plugin loads its native SDK automatically, or set `WORKBUDDY_DEVICE_TOKEN` to a token captured from an official client. Billing (`_quota`/`_checkin`) is unaffected.
 - **`401`/`403` even after refresh** — the desktop session expired: sign in to the WorkBuddy desktop app again, or use `opencode auth login`.
 - **Browser Login never completes** — the account belongs to the *other* endpoint. Pick the matching integration point (`WorkBuddy AI` vs `WorkBuddy AI (CN)`); each one opens its own login page, so no `WORKBUDDY_BASE_URL` juggling is needed.
 - **`WorkBuddy credentials not found. Run /connect workbuddy-cn`** — that integration point has never logged in. Its store is separate from `workbuddy`'s by design; sign in once per endpoint.
@@ -317,6 +344,7 @@ The offline suite runs with no credentials and no network, against a sandboxed c
 | `test/quota.mjs` | billing isolation: transport failure, HTTP 500, an HTML wall served at `200`, an emptied payload, a vanished campaign, missing credentials, both kill-switches, expiry parsing — and that none of it can throw, mutate a credential, or unregister a tool |
 | `test/stream.mjs` | SSE framing (one answer must be one `text-start`/`text-end` pair) |
 | `test/log.mjs` | logging policy: clean terminal, full trace to the log file |
+| `test/device-token.mjs` | the chat channel-check header: env/option precedence, region split, `X-Device-Token` attached when available and omitted cleanly when not |
 
 `test/live.mjs [model] [intl|cn]` and `test/tools.mjs [model] [intl|cn]` hit the real gateway and need a login for the access point they target (`hy3` is free on both, so it is the cheapest default). Both also read `$WORKBUDDY_REGION`.
 

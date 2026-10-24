@@ -8,9 +8,15 @@ import {
   BILLING_CHECKIN_PATH,
   BILLING_DISABLE_ENV,
   BILLING_RESOURCE_PATH,
+  CHECKIN_ALREADY_ALT_CODE,
   CHECKIN_ALREADY_CODE,
   CHECKIN_DISABLE_ENV,
+  ENTERPRISE_USAGE_PATH,
+  GROWTH_BUDDY_CLAIM_PATH,
+  GROWTH_BUDDY_INFO_PATH,
+  GROWTH_BUDDY_PRODUCT_CODE,
   type WBRegion,
+  WORKBUDDY_CLIENT_VERSION,
 } from "./constants.js";
 import { envBool } from "./env-helpers.js";
 import { errorMessage, logPlugin, logWarn } from "./log.js";
@@ -58,6 +64,8 @@ export type QuotaReport = {
   soonestExpiryMs: number;
   /** Gateway's own aggregate, when it sent one -- cross-checks totalRemain. */
   reportedTotal?: number;
+  /** Enterprise allocation: limitNum is a cycle allocation, not a package. */
+  unlimited?: boolean;
   error?: string;
   /** True when a kill-switch env, not a network fault, stopped the call. */
   disabled?: boolean;
@@ -65,10 +73,13 @@ export type QuotaReport = {
 
 export type CheckinResult = {
   /**
-   * "claimed" today's grant was minted, "already" nothing to claim, "failed"
-   * (endpoint refused/unreachable), "disabled" (kill-switch env, no call made).
+   * "claimed" a grant was minted, "already" nothing to claim, "none" the
+   * international Growth Buddy activity has no reward pending (it is not a
+   * check-in there), "failed" (endpoint refused/unreachable), "disabled"
+   * (kill-switch env, no call made), "unsupported" (enterprise account: the
+   * upstream rejects every personal-growth endpoint outright).
    */
-  status: "claimed" | "already" | "failed" | "disabled";
+  status: "claimed" | "already" | "none" | "failed" | "disabled" | "unsupported";
   region: WBRegion;
   message: string;
 };
@@ -97,7 +108,7 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
-function numberField(record: Record<string, unknown>, ...keys: string[]): number {
+export function numberField(record: Record<string, unknown>, ...keys: string[]): number {
   for (const key of keys) {
     const value = record[key];
     if (typeof value === "number" && Number.isFinite(value)) return value;
@@ -127,7 +138,7 @@ export function parseExpiryMs(value: unknown): number {
   return 0;
 }
 
-function billingHeaders(
+export function billingHeaders(
   cred: WorkBuddyCredentials,
   options: WorkBuddyProviderOptions,
 ): Record<string, string> {
@@ -137,12 +148,33 @@ function billingHeaders(
   return headers;
 }
 
-/** Sends one billing request; throws on transport/HTTP errors (callers wrap). */
-async function postBilling(
+/**
+ * Activity ("Growth Buddy") requests are gated on desktop-client identity: the
+ * reference client announces its app version and product and additionally
+ * scopes the call with `X-Product-Code`. Billing headers announce `X-Product:
+ * SaaS`, which those endpoints reject, so this is an override, not a union.
+ */
+export function activityHeaders(
   cred: WorkBuddyCredentials,
   options: WorkBuddyProviderOptions,
+): Record<string, string> {
+  const headers = billingHeaders(cred, options);
+  headers["User-Agent"] = `WorkBuddy/${WORKBUDDY_CLIENT_VERSION}`;
+  headers["X-IDE-Type"] = "WorkBuddy";
+  headers["X-IDE-Name"] = "WorkBuddy";
+  headers["X-IDE-Version"] = WORKBUDDY_CLIENT_VERSION;
+  headers["X-Product"] = "WorkBuddy";
+  headers["X-Product-Code"] = GROWTH_BUDDY_PRODUCT_CODE;
+  return headers;
+}
+
+/** Sends one billing request; throws on transport/HTTP errors (callers wrap). */
+export async function requestBilling(
+  cred: WorkBuddyCredentials,
+  method: "GET" | "POST",
   path: string,
-  body: Record<string, unknown>,
+  body: Record<string, unknown> | unknown[] | undefined,
+  headers: Record<string, string>,
 ): Promise<{
   status: number;
   code: number;
@@ -153,9 +185,9 @@ async function postBilling(
   const base = cred.domain ? `https://${cred.domain}` : "";
   if (!base) throw new Error("no base URL for this region");
   const response = await fetch(`${base}${path}`, {
-    method: "POST",
-    headers: billingHeaders(cred, options),
-    body: JSON.stringify(body),
+    method,
+    headers,
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     signal: AbortSignal.timeout(BILLING_TIMEOUT_MS),
   });
   const payload = asRecord(await response.json().catch(() => undefined)) ?? {};
@@ -178,6 +210,94 @@ async function postBilling(
     data,
     base,
   };
+}
+
+async function postBilling(
+  cred: WorkBuddyCredentials,
+  options: WorkBuddyProviderOptions,
+  path: string,
+  body: Record<string, unknown>,
+) {
+  return requestBilling(cred, "POST", path, body, billingHeaders(cred, options));
+}
+
+async function activityRequest(
+  cred: WorkBuddyCredentials,
+  options: WorkBuddyProviderOptions,
+  method: "GET" | "POST",
+  path: string,
+  body?: Record<string, unknown>,
+) {
+  return requestBilling(cred, method, path, body, activityHeaders(cred, options));
+}
+
+/**
+ * Enterprise allocation. The personal resource endpoint answers code 0 with an
+ * EMPTY Accounts list for enterprise credentials (verified by the reference
+ * gateway) -- showing 0 forever is a lie, the quota is real and lives behind
+ * `get-enterprise-user-usage`. Polarity note: `credit` is USAGE THIS CYCLE,
+ * the opposite of the personal "remain"; remain = limitNum - credit, and
+ * limitNum < 0 means unlimited. The enterprise POOL total is admin-only (403
+ * for members) -- this reports the member's own slice, honestly labelled.
+ */
+async function fetchEnterpriseQuota(
+  region: WBRegion,
+  cred: WorkBuddyCredentials,
+  options: WorkBuddyProviderOptions,
+): Promise<QuotaReport> {
+  const empty: QuotaReport = {
+    ok: false,
+    region,
+    base: cred.domain ? `https://${cred.domain}` : "",
+    totalRemain: 0,
+    totalCapacity: 0,
+    packages: [],
+    soonestExpiryMs: 0,
+  };
+  try {
+    const res = await postBilling(cred, options, ENTERPRISE_USAGE_PATH, {});
+    if (res.code !== 0) {
+      const message = `code=${res.code} ${res.msg}`.trim();
+      logWarn(`quota[${region}]: enterprise ${message}`);
+      return { ...empty, ok: false, error: message };
+    }
+    const limit = numberField(res.data, "limitNum", "limit_num");
+    // `credit` rides as a float (812.45); round half-up so the display never
+    // under-reports what is left (reference: floor would low-bias the answer).
+    const used = Math.round(numberField(res.data, "credit", "used_num"));
+    const expiresAtMs =
+      parseExpiryMs(res.data.cycleEndTime) || parseExpiryMs(res.data.cycleResetTime);
+    const unlimited = limit < 0;
+    const remain = unlimited ? 0 : Math.max(0, limit - used);
+    const report: QuotaReport = {
+      ...empty,
+      ok: true,
+      unlimited,
+      totalRemain: remain,
+      totalCapacity: unlimited ? 0 : limit,
+      soonestExpiryMs: unlimited || remain === 0 ? 0 : expiresAtMs,
+      packages: [
+        {
+          code: "enterprise",
+          name: "Enterprise allocation",
+          unit: "credits",
+          remain,
+          total: unlimited ? 0 : limit,
+          used,
+          status: 0,
+          expiresAtMs: unlimited ? 0 : expiresAtMs,
+        },
+      ],
+    };
+    logPlugin(
+      `quota[${region}]: enterprise allocation ${unlimited ? "unlimited" : `${remain}/${limit}`} credits`,
+    );
+    return report;
+  } catch (error) {
+    const message = errorMessage(error);
+    logWarn(`quota[${region}]: enterprise unavailable (${message})`);
+    return { ...empty, ok: false, error: message };
+  }
 }
 
 /**
@@ -203,6 +323,9 @@ export async function fetchQuota(
   try {
     const cred = await resolveWorkBuddyCredentials(options);
     empty.base = cred.domain ? `https://${cred.domain}` : "";
+    // Enterprise credentials have no personal resource packages at all; the
+    // generic branch below would faithfully report an empty set every time.
+    if (cred.enterpriseId) return fetchEnterpriseQuota(region, cred, options);
     const res = await postBilling(cred, options, BILLING_RESOURCE_PATH, {
       PageNumber: 1,
       PageSize: 100,
@@ -264,9 +387,68 @@ export async function fetchQuota(
 }
 
 /**
- * Claim today's check-in grant. Idempotent per day on the gateway side: a
- * second call answers business code {@link CHECKIN_ALREADY_CODE} ("already
- * checked in today"), which is a *result*, not a failure.
+ * International auto-credit. There is no daily check-in in that build
+ * (`productFeatures.DisableCheckin`), so credits arrive as a "Growth Buddy"
+ * activity reward: the client polls the read-only info endpoint and claims
+ * whatever it reports. The info poll is safe at any time; the claim below is
+ * only reached when the gateway actually reports a pending buddy.
+ */
+async function claimGrowthBuddy(
+  region: WBRegion,
+  options: WorkBuddyProviderOptions,
+  cred: WorkBuddyCredentials,
+): Promise<CheckinResult> {
+  const info = await activityRequest(cred, options, "GET", GROWTH_BUDDY_INFO_PATH);
+  if (info.code !== 0) {
+    const message = `code=${info.code} ${info.msg || `HTTP ${info.status}`}`.trim();
+    logWarn(`checkin[${region}]: growth info ${message}`);
+    return { status: "failed", region, message };
+  }
+  const buddy = asRecord(info.data.buddy);
+  if (!buddy) {
+    logPlugin(`checkin[${region}]: no Growth Buddy reward pending`);
+    return {
+      status: "none",
+      region,
+      message: info.msg || "No Growth Buddy reward is available right now.",
+    };
+  }
+  const res = await activityRequest(cred, options, "POST", GROWTH_BUDDY_CLAIM_PATH, {});
+  if (res.code === 0) {
+    logPlugin(`checkin[${region}]: Growth Buddy reward claimed`);
+    return {
+      status: "claimed",
+      region,
+      message: res.msg || "Growth Buddy reward claimed.",
+    };
+  }
+  const message = `code=${res.code} ${res.msg || `HTTP ${res.status}`}`.trim();
+  logWarn(`checkin[${region}]: growth claim ${message}`);
+  return { status: "failed", region, message };
+}
+
+/**
+ * Enterprise accounts have NO personal growth system: the upstream answers
+ * 400 code 10001 ("enterprise accounts not supported") for the daily check-in
+ * and claim endpoints, and 403 "growth system is only available for personal
+ * users" for every /activity/growth/* endpoint (reference-verified A/B).
+ * Short-circuit BEFORE any credential resolution side effects so an enterprise
+ * account makes zero pointless calls.
+ */
+export function enterpriseNotice(region: WBRegion): CheckinResult {
+  return {
+    status: "unsupported",
+    region,
+    message:
+      "Enterprise accounts have no personal growth system: the upstream rejects the check-in, " +
+      "growth, task and compensation endpoints outright.",
+  };
+}
+
+/**
+ * Claim today's credit grant. CN has a real daily check-in, idempotent per day
+ * (a second call answers business code {@link CHECKIN_ALREADY_CODE}); the
+ * international build instead claims the Growth Buddy activity reward.
  */
 export async function dailyCheckin(
   region: WBRegion,
@@ -275,13 +457,19 @@ export async function dailyCheckin(
   const env = checkinDisabledBy();
   if (env) return { status: "disabled", region, message: disabledNotice(env) };
   try {
+    if (region === "intl") {
+      const cred = await resolveWorkBuddyCredentials(options);
+      if (cred.enterpriseId) return enterpriseNotice(region);
+      return await claimGrowthBuddy(region, options, cred);
+    }
     const cred = await resolveWorkBuddyCredentials(options);
+    if (cred.enterpriseId) return enterpriseNotice(region);
     const res = await postBilling(cred, options, BILLING_CHECKIN_PATH, {});
     if (res.code === 0) {
       logPlugin(`checkin[${region}]: daily credits claimed`);
       return { status: "claimed", region, message: res.msg || "Daily check-in claimed." };
     }
-    if (res.code === CHECKIN_ALREADY_CODE) {
+    if (res.code === CHECKIN_ALREADY_CODE || res.code === CHECKIN_ALREADY_ALT_CODE) {
       return { status: "already", region, message: res.msg || "Already checked in today." };
     }
     logWarn(`checkin[${region}]: code=${res.code} ${res.msg}`);
@@ -303,9 +491,14 @@ export function formatQuota(report: QuotaReport): string {
   if (!report.ok) return `Balance unavailable: ${report.error ?? "unknown error"}`;
   const lines: string[] = [];
   lines.push(`Account: ${report.base} (${report.region})`);
-  lines.push(
-    `Total left: ${report.totalRemain} credits (granted ${report.totalCapacity} this cycle)`,
-  );
+  if (report.unlimited) {
+    const used = report.packages[0]?.used ?? 0;
+    lines.push(`Total left: unlimited (enterprise allocation, ${used} used this cycle)`);
+  } else {
+    lines.push(
+      `Total left: ${report.totalRemain} credits (granted ${report.totalCapacity} this cycle)`,
+    );
+  }
   if (report.reportedTotal !== undefined && report.reportedTotal !== report.totalRemain) {
     lines.push(`gateway reports total remaining: ${report.reportedTotal}`);
   }
