@@ -11,6 +11,7 @@ import {
 import { refreshModelCatalogue } from "./catalogue.js";
 import {
   CN_STORE_NAME,
+  INTL_ENABLE_ENV,
   INTL_STORE_NAME,
   PROVIDER_ID,
   PROVIDER_ID_CN,
@@ -48,47 +49,17 @@ import {
   type WorkBuddyModelDefinition,
 } from "./models.js";
 import { fetchQuota, formatQuota } from "./quota.js";
+import {
+  formatClosureReport as sharedFormatClosureReport,
+  formatTasksReport as sharedFormatTasksReport,
+} from "./reports.js";
+import { defineV2 } from "./v2.js";
 
 /** Human lines for a growth closure report: one glyph + action + detail. */
-function formatClosureReport(report: GrowthClosureReport): string {
-  if (report.disabled) return `growth[${report.region}]: disabled — ${report.error ?? ""}`;
-  if (report.unsupported)
-    return `growth[${report.region}]: enterprise account — no personal growth system`;
-  const glyph = { ok: "✔", skipped: "→", failed: "✘" } as const;
-  const lines = report.steps.map(
-    (step) => `  ${glyph[step.status]} ${step.action}: ${step.detail}`,
-  );
-  const head = `growth[${report.region}]: ${report.ok ? "ok" : "completed with failures"}`;
-  const rewards = report.rewards.length > 0 ? `\n  rewards: ${report.rewards.join(", ")}` : "";
-  return [head, ...lines].join("\n") + rewards;
-}
+const formatClosureReport = sharedFormatClosureReport;
 
 /** Human table for the task scan. */
-function formatTasksReport(report: TasksReport): string {
-  if (report.unsupported)
-    return `tasks[${report.region}]: enterprise account — no personal growth system`;
-  if (!report.ok)
-    return `tasks[${report.region}]: unavailable — ${report.error ?? "unknown error"}`;
-  if (report.tasks.length === 0) return `tasks[${report.region}]: no tasks listed`;
-  const lines = report.tasks.map((task) => {
-    const state = task.claimed
-      ? "claimed"
-      : task.claimable
-        ? "CLAIMABLE"
-        : task.locked
-          ? "locked"
-          : `${task.current}/${task.target}`;
-    const reward = [
-      task.credit > 0 ? `+${task.credit}c` : "",
-      task.energy > 0 ? `+${task.energy}e` : "",
-    ]
-      .filter(Boolean)
-      .join(" ");
-    return `  ${task.claimable ? "★" : " "} ${task.code} — ${task.title || "(untitled)"} ${reward} [${state}]`;
-  });
-  const head = `tasks[${report.region}]: ${report.tasks.length} listed, ${report.claimableCount} claimable`;
-  return [head, ...lines].join("\n");
-}
+const formatTasksReport = sharedFormatTasksReport;
 
 export { createWorkBuddy, WorkBuddyLanguageModel };
 
@@ -416,6 +387,29 @@ function storedToOptions(stored: StoredCredentialShape): WorkBuddyProviderOption
 }
 
 async function setupV2(ctx: PluginContext, opts: WorkBuddyPluginOptions): Promise<void> {
+  // opencode v2 (>= 2.x) removed ctx.catalog (and reshaped ctx.integration /
+  // ctx.aisdk) from the plugin context -- the npm-loader `config` path now
+  // registers providers. Detect that shape and fall back to the legacy hooks,
+  // which v2 still runs, instead of crashing with "undefined is not an object
+  // (evaluating 'ctx.catalog.transform')" -- the failure that made BOTH
+  // integration points vanish from the provider list after an opencode upgrade.
+  const ctxShape = ctx as unknown as {
+    catalog?: unknown;
+    integration?: { transform?: unknown };
+    aisdk?: unknown;
+  };
+  if (
+    !ctx ||
+    typeof ctxShape.catalog !== "object" ||
+    ctxShape.catalog === null ||
+    typeof ctxShape.integration?.transform !== "function" ||
+    typeof ctxShape.aisdk !== "object"
+  ) {
+    logInfo(
+      "setup[v2]: plugin ctx lacks the v1 catalog/integration/aisdk API (opencode v2) -- deferring to legacy hooks",
+    );
+    return;
+  }
   const id = providerID(opts);
   const name = providerName(opts);
   logInfo(`setup[v2]: begin (${id})`);
@@ -815,6 +809,17 @@ function legacyHooks(options?: WorkBuddyPluginOptions): Hooks {
 export type WorkBuddyRegion = "intl" | "cn";
 
 /**
+ * International kill switch. The intl endpoint now rejects chat without the
+ * Turing device token (code 11128), which only the Windows/macOS desktop app
+ * can mint -- so on this machine the intl integration point is disabled by
+ * default: no provider, no auth entry, no tools, zero network calls. Set
+ * WORKBUDDY_ENABLE_INTL=1 to bring it back (e.g. on a desktop-app machine).
+ */
+function intlEnabled(): boolean {
+  return readEnvSafe(INTL_ENABLE_ENV) === "1";
+}
+
+/**
  * Build one integration point. AuthHook binds a single provider, so the
  * international and CN endpoints are two instances of this module.
  *
@@ -825,13 +830,22 @@ export type WorkBuddyRegion = "intl" | "cn";
  */
 export function definePlugin(region: WorkBuddyRegion = "intl") {
   const r = region === "cn" ? CN_REGION : INTL_REGION;
+  // v2 entry (@opencode/plugin, opencode >= 2): Plugin.define({ id, setup }).
+  // v1 keeps reading `server`; v2 ignores it. Both share the same region.
+  const v2 = defineV2(r as never) as unknown as { id: string; setup: unknown };
   return {
     id: r.moduleID,
-    setup: (ctx: PluginContext) => setupV2(ctx, withRegion(r, ctx.options)),
+    setup: v2.setup as (ctx: PluginContext) => unknown,
     server: async (input: PluginInput, options?: PluginOptions) => {
       // First thing that happens: route the trace into opencode's own log
       // file so a normal session shows only real problems on screen.
       installLogSink(input?.client as LogClient | undefined);
+      if (r.region === "intl" && !intlEnabled()) {
+        logInfo(
+          "intl integration point disabled (upstream device-token gate; WORKBUDDY_ENABLE_INTL=1 re-enables)",
+        );
+        return {};
+      }
       return legacyHooks(withRegion(r, options));
     },
   };

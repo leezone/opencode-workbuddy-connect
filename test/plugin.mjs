@@ -18,6 +18,38 @@ const check = (cond, msg) => {
 
 // --- no-auth pass: neither region logged in -------------------------------
 
+// --- intl kill switch -------------------------------------------------------
+// The international integration point is DISABLED by default (the upstream
+// device-token gate makes chat impossible without the desktop app). It must
+// register no provider, no auth and no tools -- and it must come back with
+// WORKBUDDY_ENABLE_INTL=1.
+{
+  process.env.WORKBUDDY_AUTH_FILE = "/nonexistent/workbuddy-test/no-such-file.info";
+  delete process.env.WORKBUDDY_TOKEN;
+  delete process.env.WORKBUDDY_CN_TOKEN;
+
+  const disabled = definePlugin("intl");
+  const hooks = await disabled.server({ project: {}, client: {} }, {});
+  const cfg = { provider: {} };
+  await hooks.config?.(cfg);
+  check(
+    !hooks.config && Object.keys(cfg.provider).length === 0,
+    "disabled intl must register no config provider",
+  );
+  check(!hooks.auth, "disabled intl must not offer auth");
+  check(!hooks.tool || Object.keys(hooks.tool).length === 0, "disabled intl must not offer tools");
+
+  process.env.WORKBUDDY_ENABLE_INTL = "1";
+  const revived = definePlugin("intl");
+  const revHooks = await revived.server(
+    { project: {}, client: {} },
+    { storeName: "workbuddy-test-nonexistent-intl.json" },
+  );
+  check(typeof revHooks.config === "function", "WORKBUDDY_ENABLE_INTL=1 must revive intl");
+  delete process.env.WORKBUDDY_ENABLE_INTL;
+}
+process.env.WORKBUDDY_ENABLE_INTL = "1";
+
 // --- no-auth pass: neither region logged in -------------------------------
 // Both integration points share one process, so the offline placeholder must
 // appear exactly ONCE (first region to set up wins) and the other must stay

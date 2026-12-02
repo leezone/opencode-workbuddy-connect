@@ -161,6 +161,15 @@ export const CHECKIN_DISABLE_ENV = "WORKBUDDY_DISABLE_CHECKIN";
 /** Umbrella switch: disables balance *and* check-in together. */
 export const BILLING_DISABLE_ENV = "WORKBUDDY_DISABLE_BILLING";
 
+/**
+ * International integration-point kill switch. The intl gateway now rejects
+ * chat without a Turing device token (code 11128); the token can only be
+ * minted by the Windows/macOS desktop app's native SDK, so on machines
+ * without it the intl point is disabled entirely (no provider, no auth entry,
+ * no tools, zero network calls). `WORKBUDDY_ENABLE_INTL=1` brings it back.
+ */
+export const INTL_ENABLE_ENV = "WORKBUDDY_ENABLE_INTL";
+
 /** Business code meaning "already checked in today" -- success-shaped, not a fault. */
 export const CHECKIN_ALREADY_CODE = 10001;
 /** Second observed already-checked-in code (reference: 10001/14001). */
