@@ -15,10 +15,12 @@ import {
   baseUrlFor,
   chatHeaders,
   connectName,
-  refreshWorkBuddyToken,
+  isRefreshRevoked,
   regionOfOptions,
   resolveWorkBuddyCredentials,
   saveOwnStore,
+  sharedRefresh,
+  storeKey,
   type WorkBuddyCredentials,
   type WorkBuddyProviderOptions,
 } from "./auth.js";
@@ -27,7 +29,7 @@ import { resolveDeviceToken } from "./device-token.js";
 import { collectToolNames, MarkupRepair } from "./dsml.js";
 import { readEnvSafe } from "./env-helpers.js";
 import { classifyUpstreamError, extractUpstreamId } from "./errors.js";
-import { errorMessage, logPlugin, logWarn } from "./log.js";
+import { errorMessage, logError, logPlugin, logWarn } from "./log.js";
 import { getModelDefinition, OFFLINE_MODEL_ID, type WorkBuddyModelDefinition } from "./models.js";
 import {
   applyNeutralSystem,
@@ -456,10 +458,21 @@ export class WorkBuddyLanguageModel implements LanguageModelV3 {
   private async renew(cred: WorkBuddyCredentials): Promise<WorkBuddyCredentials | undefined> {
     if (!cred.refreshToken) return undefined;
     try {
-      const next = await refreshWorkBuddyToken(cred, baseUrlFor(cred, this.providerOptions));
+      const next = await sharedRefresh(
+        cred,
+        baseUrlFor(cred, this.providerOptions),
+        storeKey(this.providerOptions),
+      );
       saveOwnStore(next, this.providerOptions.storeName);
       return next;
     } catch (error) {
+      if (isRefreshRevoked(error)) {
+        logError(
+          `chat: renewal refused -- the upstream revoked this login session (refresh token ` +
+            `invalid_grant). Replay is pointless; re-run /connect ${connectName(this.providerOptions)}.`,
+        );
+        return undefined;
+      }
       logWarn(`chat: renewal failed (${errorMessage(error)})`);
       return undefined;
     }

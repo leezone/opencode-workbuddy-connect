@@ -20,7 +20,7 @@ import {
   WORKBUDDY_UID_ENV,
 } from "./constants.js";
 import { readEnvSafe, writeJsonAtomic } from "./env-helpers.js";
-import { errorMessage, logWarn } from "./log.js";
+import { errorMessage, logError, logWarn } from "./log.js";
 
 export interface WorkBuddyCredentials {
   accessToken: string;
@@ -264,6 +264,54 @@ function isFresh(cred: WorkBuddyCredentials): boolean {
   return Date.now() + REFRESH_SKEW_MS < cred.expiresAtMs;
 }
 
+/**
+ * Refresh tokens appear to be single-use on the account service side: a
+ * second exchange with the same value is answered `invalid_grant: refresh
+ * token revoked`, which kills the login session for everyone holding it.
+ * Several entry points can race into that -- a TUI and a `serve` process,
+ * the retry path in language-model, growth tools -- so exchanges within one
+ * process are funneled through this map: concurrent callers share the
+ * pending refresh for the same store.
+ */
+const inflightRefresh = new Map<string, Promise<WorkBuddyCredentials>>();
+
+export function storeKey(options: WorkBuddyProviderOptions): string {
+  return options.storeName || INTL_STORE_NAME;
+}
+
+export function sharedRefresh(
+  cred: WorkBuddyCredentials,
+  base: string,
+  key: string,
+): Promise<WorkBuddyCredentials> {
+  const pending = inflightRefresh.get(key);
+  if (pending) return pending;
+  const flight = refreshWorkBuddyToken(cred, base).finally(() => inflightRefresh.delete(key));
+  inflightRefresh.set(key, flight);
+  return flight;
+}
+
+/**
+ * True when the failure means "this login no longer exists upstream" rather
+ * than "the network hiccupped". Revoked is terminal; retrying with the same
+ * refresh token makes it *more* terminal (see sharedRefresh's note), so
+ * callers must stop spending the credential and tell the user to re-login.
+ */
+export function isRefreshRevoked(error: unknown): boolean {
+  // Real refresh failures are Errors, but a rejection carrying a plain
+  // `{ message }` object should still classify: check it before stringifying.
+  const candidate =
+    error instanceof Error || typeof error === "string"
+      ? error
+      : ((error as null | { message?: unknown })?.message ?? error);
+  const message = errorMessage(candidate).toLowerCase();
+  return (
+    message.includes("invalid_grant") ||
+    message.includes("refresh token revoked") ||
+    message.includes("12153")
+  );
+}
+
 /** The opencode provider id this set of options belongs to. Falls back to the
  * base URL so a hand-wired CN integration still gets the right hints. */
 export function connectName(options: WorkBuddyProviderOptions): string {
@@ -325,13 +373,31 @@ export async function resolveWorkBuddyCredentials(
   }
   if (isFresh(cred)) return cred;
 
-  const refreshed = await refreshWorkBuddyToken(cred, baseUrlFor(cred, options)).catch((error) => {
-    logWarn(`auth: refresh failed (${errorMessage(error)})`);
-    return undefined;
-  });
+  let refreshError: unknown;
+  const refreshed = await sharedRefresh(cred, baseUrlFor(cred, options), storeKey(options)).catch(
+    (error) => {
+      refreshError = error;
+      return undefined;
+    },
+  );
   if (refreshed) {
     saveOwnStore(refreshed, options.storeName);
     return refreshed;
+  }
+  // Upstream revoked the login session itself (idsvc `invalid_grant`). The
+  // access token is dead at the gateway no matter how far its expiry sits in
+  // the future -- spending it would only surface a bare 401. Fail loudly with
+  // the one action that can fix it.
+  if (isRefreshRevoked(refreshError)) {
+    logError(
+      `auth: the upstream account service revoked the ${storeKey(options)} login session ` +
+        `(refresh token invalid_grant). A newer login elsewhere, or a refresh race between ` +
+        `opencode processes, rotated it out from under us.`,
+    );
+    throw new Error(
+      `WorkBuddy revoked this login at the account service (not a local expiry). ` +
+        `Sign in again: /connect ${connectName(options)}.`,
+    );
   }
   // Refresh failed. If the old token is not yet hard-expired, spend it anyway
   // and let the request path surface a rejection; a transient outage should

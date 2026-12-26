@@ -414,17 +414,19 @@ export async function setupV24(ctx: V2Context, region: Region): Promise<() => vo
             url: authUrl,
             instructions: `Complete the ${name} login in the browser, then return to opencode.`,
             mode: "auto" as const,
-            callback: pollPluginCredential(state, base).then((cred: WorkBuddyCredentials) => ({
-              type: "oauth" as const,
-              methodID: methodID as never,
-              refresh: cred.refreshToken,
-              access: cred.accessToken,
-              expires: cred.expiresAtMs ?? 0,
-              metadata: {
-                userID: cred.uid,
-                baseUrl: cred.domain ? `https://${cred.domain}` : base,
-              },
-            })),
+            callback: pollPluginCredential(state, base, region.storeName).then(
+              (cred: WorkBuddyCredentials) => ({
+                type: "oauth" as const,
+                methodID: methodID as never,
+                refresh: cred.refreshToken,
+                access: cred.accessToken,
+                expires: cred.expiresAtMs ?? 0,
+                metadata: {
+                  userID: cred.uid,
+                  baseUrl: cred.domain ? `https://${cred.domain}` : base,
+                },
+              }),
+            ),
           };
         },
       });

@@ -11,6 +11,7 @@ const OFFLINE = [
   "catalogue.mjs",
   "quota.mjs",
   "plugin.mjs",
+  "auth.mjs",
   "log.mjs",
   "stream.mjs",
   "device-token.mjs",
